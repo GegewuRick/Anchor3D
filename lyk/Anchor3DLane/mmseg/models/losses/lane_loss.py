@@ -17,6 +17,122 @@ from ..builder import LOSSES, build_assigner
 from .kornia_focal import FocalLoss
 from .utils import get_class_weight, weight_reduce_loss
 
+
+def compute_lane_iou(pred_x, pred_z, target_x, target_z, vis_mask, extended_radius=0.5):
+    """
+    Compute LaneIoU between predicted and target lanes in 3D space.
+
+    Args:
+        pred_x: Predicted x coordinates [N, L]
+        pred_z: Predicted z coordinates [N, L]
+        target_x: Target x coordinates [N, L]
+        target_z: Target z coordinates [N, L]
+        vis_mask: Visibility mask [N, L]
+        extended_radius: Extension radius for IoU calculation
+
+    Returns:
+        iou_loss: LaneIoU loss (1 - IoU)
+    """
+    if pred_x.shape[0] == 0:
+        return torch.tensor(0.0, device=pred_x.device, dtype=pred_x.dtype)
+
+    # Compute local angles for angle-aware extension
+    dx_pred = torch.diff(pred_x, dim=1)  # [N, L-1]
+    dz_pred = torch.diff(pred_z, dim=1)  # [N, L-1]
+    dx_target = torch.diff(target_x, dim=1)  # [N, L-1]
+    dz_target = torch.diff(target_z, dim=1)  # [N, L-1]
+
+    # Compute angles (avoid division by zero)
+    angle_pred = torch.atan2(dz_pred, dx_pred + 1e-8)  # [N, L-1]
+    angle_target = torch.atan2(dz_target, dx_target + 1e-8)  # [N, L-1]
+
+    # Extend angles to all points (use nearest neighbor)
+    angle_pred_full = torch.cat([angle_pred[:, :1], angle_pred], dim=1)  # [N, L]
+    angle_target_full = torch.cat([angle_target[:, :1], angle_target], dim=1)  # [N, L]
+
+    # Compute perpendicular directions for extension
+    cos_pred = torch.cos(angle_pred_full + torch.pi/2)  # perpendicular to lane direction
+    sin_pred = torch.sin(angle_pred_full + torch.pi/2)
+    cos_target = torch.cos(angle_target_full + torch.pi/2)
+    sin_target = torch.sin(angle_target_full + torch.pi/2)
+
+    # Compute distances between corresponding points
+    dist_x = pred_x - target_x  # [N, L]
+    dist_z = pred_z - target_z  # [N, L]
+
+    # Project distances onto perpendicular directions for angle-aware IoU
+    proj_pred = dist_x * cos_pred + dist_z * sin_pred
+    proj_target = dist_x * cos_target + dist_z * sin_target
+
+    # Compute intersection and union areas for each point
+    # Use absolute projection distances
+    abs_proj_pred = torch.abs(proj_pred)
+    abs_proj_target = torch.abs(proj_target)
+
+    # Intersection: overlap between extended regions
+    intersection = torch.maximum(
+        extended_radius - abs_proj_pred,
+        torch.zeros_like(abs_proj_pred)
+    ) * torch.maximum(
+        extended_radius - abs_proj_target,
+        torch.zeros_like(abs_proj_target)
+    ) * 2  # *2 because we extend in both directions
+
+    # Union: area of extended regions minus intersection
+    union = (2 * extended_radius) * 2 + (2 * extended_radius) * 2 - intersection  # pred_area + target_area - intersection
+
+    # Apply visibility mask and compute IoU
+    valid_points = vis_mask.sum(dim=1, keepdim=True) + 1e-8  # [N, 1]
+
+    intersection_sum = (intersection * vis_mask).sum(dim=1, keepdim=True)  # [N, 1]
+    union_sum = (union * vis_mask).sum(dim=1, keepdim=True)  # [N, 1]
+
+    iou = intersection_sum / union_sum  # [N, 1]
+    iou = torch.clamp(iou, 0.0, 1.0)
+
+    # Return 1 - IoU as loss (higher when IoU is lower)
+    iou_loss = 1.0 - iou.mean()
+
+    return iou_loss
+
+
+@LOSSES.register_module()
+class LaneIoULoss(nn.Module):
+    """LaneIoU Loss for 3D lane detection.
+
+    This loss computes the Intersection over Union (IoU) between predicted
+    and target lanes in 3D space, considering the geometric structure of lanes.
+    """
+
+    def __init__(self, extended_radius=0.5, weight=1.0, reduction='mean'):
+        super(LaneIoULoss, self).__init__()
+        self.extended_radius = extended_radius
+        self.weight = weight
+        self.reduction = reduction
+
+    def forward(self, pred_x, pred_z, target_x, target_z, vis_mask):
+        """
+        Args:
+            pred_x: Predicted x coordinates [N, L]
+            pred_z: Predicted z coordinates [N, L]
+            target_x: Target x coordinates [N, L]
+            target_z: Target z coordinates [N, L]
+            vis_mask: Visibility mask [N, L]
+
+        Returns:
+            loss: LaneIoU loss
+        """
+        loss = compute_lane_iou(pred_x, pred_z, target_x, target_z, vis_mask, self.extended_radius)
+
+        if self.reduction == 'mean':
+            loss = loss.mean()
+        elif self.reduction == 'sum':
+            loss = loss.sum()
+        elif self.reduction == 'none':
+            pass
+
+        return self.weight * loss
+
 @LOSSES.register_module()
 class LaneLoss(nn.Module):
     def __init__(self,
@@ -29,7 +145,10 @@ class LaneLoss(nn.Module):
                  use_sigmoid=False,
                  loss_weights=None,
                  anchor_assign=True,
-                 assign_cfg=None):
+                 assign_cfg=None,
+                 use_lane_iou=False,
+                 lane_iou_weight=0.1,
+                 lane_iou_extended_radius=0.5):
         super(LaneLoss, self).__init__()
         self.focal_alpha = focal_alpha
         self.focal_gamma = focal_gamma
@@ -43,6 +162,17 @@ class LaneLoss(nn.Module):
         self.anchor_assign = anchor_assign
         self.fp16_enabled = False
         self.assigner = build_assigner(assign_cfg)
+
+        # LaneIoU related parameters
+        self.use_lane_iou = use_lane_iou
+        self.lane_iou_weight = lane_iou_weight
+        self.lane_iou_extended_radius = lane_iou_extended_radius
+        if self.use_lane_iou:
+            self.lane_iou_loss = LaneIoULoss(
+                extended_radius=lane_iou_extended_radius,
+                weight=lane_iou_weight,
+                reduction='mean'
+            )
         
     def forward(self, proposals_list, targets):
         focal_loss = FocalLoss(alpha=self.focal_alpha, gamma=self.focal_gamma)
@@ -126,6 +256,17 @@ class LaneLoss(nn.Module):
             reg_losses_z += reg_loss_z.sum() / valid_points
             reg_loss_vis = smooth_l1_loss(vis_pred, vis_target)
             reg_losses_vis += reg_loss_vis.mean()
+
+            # Compute LaneIoU loss if enabled
+            if self.use_lane_iou and hasattr(self, 'lane_iou_loss'):
+                lane_iou_loss_val = self.lane_iou_loss(
+                    x_pred, z_pred, x_target, z_target, vis_target
+                )
+                # Add to existing losses (we'll create a separate loss entry)
+                if not hasattr(self, 'lane_iou_losses'):
+                    self.lane_iou_losses = 0
+                self.lane_iou_losses += lane_iou_loss_val
+
             cls_loss = focal_loss(cls_pred, cls_target)
             
             if self.use_sigmoid:
@@ -140,6 +281,14 @@ class LaneLoss(nn.Module):
         reg_losses_vis = reg_losses_vis / valid_imgs
 
         losses = {'cls_loss': cls_losses, 'reg_losses_x': reg_losses_x, 'reg_losses_z': reg_losses_z, 'reg_losses_vis': reg_losses_vis}
+
+        # Add LaneIoU loss if used
+        if self.use_lane_iou and hasattr(self, 'lane_iou_losses'):
+            lane_iou_losses = self.lane_iou_losses / valid_imgs
+            losses['lane_iou_loss'] = lane_iou_losses
+            # Update loss weights if lane_iou_loss is not in loss_weights
+            if 'lane_iou_loss' not in self.loss_weights:
+                self.loss_weights['lane_iou_loss'] = 1.0
 
         for k in losses.keys():
             losses[k] = losses[k] * self.loss_weights[k]

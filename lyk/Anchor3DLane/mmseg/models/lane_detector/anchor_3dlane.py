@@ -66,6 +66,8 @@ class Anchor3DLane(BaseModule):
                  num_category = 21,
                  loss_lane = None,
                  loss_aux = None,
+                 sad_loss = None,
+                 lane_iou_loss = None,
                  init_cfg = None,
                  train_cfg = None,
                  test_cfg = None):
@@ -82,6 +84,8 @@ class Anchor3DLane(BaseModule):
         self.num_category = num_category
         self.enc_layers = enc_layers
         self.fp16_enabled = False
+        self.sad_cfg = sad_loss if sad_loss is not None else dict(enable=False)
+        self.lane_iou_cfg = lane_iou_loss if lane_iou_loss is not None else dict(enable=False)
 
         # Anchor
         self.y_steps = np.array(y_steps, dtype=np.float32)
@@ -139,6 +143,14 @@ class Anchor3DLane(BaseModule):
         self.reg_vis_layer.append(DecodeLayer(self.anchor_feat_channels * self.anchor_feat_len, self.anchor_feat_channels, self.anchor_len))
 
         # build loss function
+        # Add LaneIoU configuration to loss_lane if not already present
+        if loss_lane is not None and 'use_lane_iou' not in loss_lane:
+            loss_lane = loss_lane.copy()
+            loss_lane.update({
+                'use_lane_iou': self.lane_iou_cfg.get('enable', False),
+                'lane_iou_weight': self.lane_iou_cfg.get('weight', 0.1),
+                'lane_iou_extended_radius': self.lane_iou_cfg.get('extended_radius', 0.5),
+            })
         self.lane_loss = build_loss(loss_lane)
 
         # build iterative regression layers
@@ -225,6 +237,7 @@ class Anchor3DLane(BaseModule):
 
     def feature_extractor(self, img, mask):
         output = self.backbone(img)
+        distill_feats = output if isinstance(output, (list, tuple)) else (output, )
         if self.neck is not None:
             output = self.neck(output)
             feat = output[0]
@@ -244,7 +257,7 @@ class Anchor3DLane(BaseModule):
         trans_feat = self.transformer_layer(feat, src_key_padding_mask=mask_interp, pos=pos)  
         trans_feat = trans_feat.permute(1, 2, 0).reshape(bs, c, h, w)  # [bs, c, h, w]
 
-        return trans_feat
+        return trans_feat, distill_feats
 
     @force_fp32()
     def get_proposals(self, project_matrixes, anchor_feat, iter_idx=0, proposals_prev=None):
@@ -289,7 +302,7 @@ class Anchor3DLane(BaseModule):
     def encoder_decoder(self, img, mask, gt_project_matrix, **kwargs):
         # img: [B, 3, inp_h, inp_w]; mask: [B, 1, 36, 480]
         batch_size = img.shape[0]
-        trans_feat = self.feature_extractor(img, mask)
+        trans_feat, distill_feats = self.feature_extractor(img, mask)
 
         # anchor
         anchor_feat = self.anchor_projection(trans_feat)
@@ -304,14 +317,15 @@ class Anchor3DLane(BaseModule):
 
         for iter in range(self.iter_reg):
             proposals_prev = reg_proposals_all[iter]
-            reg_proposals_all.append(self.get_proposals(project_matrixes, anchor_feat, iter+1, proposals_prev))
+            reg_proposals_next = self.get_proposals(project_matrixes, anchor_feat, iter+1, proposals_prev)
+            reg_proposals_all.append(reg_proposals_next)
             anchors_all.append(proposals_prev[:, :, :5+self.anchor_len*3])
 
-        output = {'reg_proposals':reg_proposals_all[-1], 'anchors':anchors_all[-1]}
+        output = {'reg_proposals': reg_proposals_all[-1], 'anchors': anchors_all[-1]}
         if self.iter_reg > 0:
-            output_aux = {'reg_proposals':reg_proposals_all[:-1], 'anchors':anchors_all[:-1]}
-            return output, output_aux
-        return output, None
+            output_aux = {'reg_proposals': reg_proposals_all[:-1], 'anchors': anchors_all[:-1]}
+            return output, output_aux, distill_feats
+        return output, None, distill_feats
         
 
     def obtain_projection_matrix(self, project_matrix, feat_size):
@@ -370,12 +384,12 @@ class Anchor3DLane(BaseModule):
     def forward_dummy(self, img, mask=None, img_metas=None, gt_project_matrix=None, **kwargs):
         mask = img.new_zeros((img.shape[0], 1, img.shape[2], img.shape[3]))
         gt_project_matrix = img.new_zeros((img.shape[0], 3, 4))
-        output, _ = self.encoder_decoder(img, mask, gt_project_matrix, **kwargs)
+        output, _, _ = self.encoder_decoder(img, mask, gt_project_matrix, **kwargs)
         return output
 
     def forward_test(self, img, mask=None, img_metas=None, gt_project_matrix=None, **kwargs):
         gt_project_matrix = gt_project_matrix.squeeze(1)
-        output, _ = self.encoder_decoder(img, mask, gt_project_matrix, **kwargs)
+        output, _, _ = self.encoder_decoder(img, mask, gt_project_matrix, **kwargs)
 
         proposals_list = self.nms(output['reg_proposals'], output['anchors'], self.test_cfg.nms_thres, 
                                   self.test_cfg.conf_threshold, refine_vis=self.test_cfg.refine_vis,
@@ -401,7 +415,7 @@ class Anchor3DLane(BaseModule):
     
 
     @force_fp32()
-    def loss(self, output, gt_3dlanes, output_aux=None):
+    def loss(self, output, gt_3dlanes, output_aux=None, distill_feats=None):
         losses = dict()
 
         # postprocess
@@ -421,10 +435,48 @@ class Anchor3DLane(BaseModule):
                 if 'loss' in k:
                     losses[k+str(iter)] = v
                 
+        # self-attention distillation
+        if self.sad_cfg.get('enable', False) and distill_feats is not None:
+            sad_loss = self.compute_sad_loss(distill_feats)
+            if sad_loss is not None:
+                losses['loss_sad'] = sad_loss
+
         other_vars = {}
         other_vars['batch_positives'] = anchor_losses['batch_positives']
         other_vars['batch_negatives'] = anchor_losses['batch_negatives']
         return losses, other_vars
+
+    def compute_sad_loss(self, feats):
+        """Self-Attention Distillation (training only)."""
+        teacher_idx = self.sad_cfg.get('teacher_index', 3)
+        student_indices = self.sad_cfg.get('student_indices', [1, 2])
+        p = float(self.sad_cfg.get('p', 2))
+        weight = float(self.sad_cfg.get('weight', 1.0))
+        if teacher_idx >= len(feats):
+            return None
+        teacher = feats[teacher_idx]
+        if teacher is None:
+            return None
+
+        def att_map(x):
+            return torch.pow(torch.abs(x), p).sum(dim=1, keepdim=True)
+
+        loss = 0.0
+        valid_cnt = 0
+        with torch.no_grad():
+            teacher_att = att_map(teacher)
+        for idx in student_indices:
+            if idx >= len(feats) or feats[idx] is None:
+                continue
+            stu = feats[idx]
+            stu_att = att_map(stu)
+            teacher_resized = F.interpolate(
+                teacher_att, size=stu_att.shape[-2:], mode='bilinear', align_corners=False)
+            loss = loss + F.mse_loss(stu_att, teacher_resized)
+            valid_cnt += 1
+        if valid_cnt == 0:
+            return None
+        return weight * loss / valid_cnt
 
     @auto_fp16(apply_to=('img', 'mask', ))
     def forward_train(self, img, mask, img_metas, gt_3dlanes=None, gt_project_matrix=None, **kwargs): 
@@ -444,8 +496,8 @@ class Anchor3DLane(BaseModule):
             dict[str, Tensor]: a dictionary of loss components
         """
         gt_project_matrix = gt_project_matrix.squeeze(1)
-        output, output_aux = self.encoder_decoder(img, mask, gt_project_matrix, **kwargs)
-        losses, other_vars = self.loss(output, gt_3dlanes, output_aux)
+        output, output_aux, distill_feats = self.encoder_decoder(img, mask, gt_project_matrix, **kwargs)
+        losses, other_vars = self.loss(output, gt_3dlanes, output_aux, distill_feats)
         return losses, other_vars
 
     def train_step(self, data_batch, optimizer=None, **kwargs):
